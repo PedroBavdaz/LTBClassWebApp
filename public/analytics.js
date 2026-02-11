@@ -76,33 +76,18 @@
 
     window.logAnalyticsEvent = (eventType, additionalData = {}) => {
         try {
-            // [NEW] Smart Context Enrichment
-            // Check if we have active project data loaded on the page
-            let contextData = {};
-            if (window.currentProject) {
-                contextData.title = window.currentProject.name;
-                contextData.projectId = window.currentProject.id;
+            // Only track video events and login (login tracked server-side)
+            if (!eventType.startsWith('video_')) {
+                return; // Skip non-video events
             }
 
-            // Context Data
+            // Simplified format: studentId, time, action
             const eventData = {
-                eventType: eventType,
-                url: window.location.pathname + window.location.search,
-                timestamp: new Date().toISOString(),
-                studentId: localStorage.getItem('studentId') || localStorage.getItem('currentStudent') || 'anonymous',
-                // [FIX] Prioritize currentStudent (active login) over studentName (legacy/stale)
-                studentName: localStorage.getItem('currentStudent') || localStorage.getItem('studentName') || 'Guest',
-                ...contextData,     // Add enriched context
-                ...additionalData   // Allow overriding
+                studentId: localStorage.getItem('studentId') || 'anonymous',
+                time: new Date().toISOString(),
+                action: eventType,
+                ...additionalData
             };
-
-            // Fix for Root URL display
-            if (eventData.url === '/' || eventData.url === '/index.html') {
-                eventData.url = 'Home';
-            } else if (eventData.url.startsWith('/?')) {
-                eventData.url = 'Home ' + eventData.url.substring(1);
-            }
-
 
             // Use Beacon if available (more reliable on page unload)
             const endpoint = '/api/analytics/event';
@@ -118,9 +103,6 @@
                 }).catch(e => console.error('[Analytics] Upload Failed', e));
             }
 
-            // Debug Log (for dev)
-            // console.log(`[Analytics] Logged: ${eventType}`, eventData);
-
         } catch (err) {
             console.error('[Analytics] Error logging event:', err);
         }
@@ -130,30 +112,9 @@
     // AUTO-TRACKERS
     // ========================================================================
 
-    // 1. Page View (Immediate)
-    // [NEW] Smart Page View for Project Page
-    // If we are on project.html, try to extract the project name from the URL "id"
-    // Example ID: "PYTHON/Beginner/101 - Calculator" -> Title: "101 - Calculator"
-    if (window.location.pathname.includes('project.html')) {
-        const params = new URLSearchParams(window.location.search);
-        const id = params.get('id');
-        let initialTitle = null;
+    // Only tracking video events (page views removed)
 
-        if (id) {
-            // Take the last part of the path (the actual folder name)
-            const parts = id.split('/');
-            initialTitle = parts[parts.length - 1]; // "101 - Calculator"
-            // Clean up encodings just in case
-            try { initialTitle = decodeURIComponent(initialTitle); } catch (e) { }
-        }
-
-        window.logAnalyticsEvent('page_view', { title: initialTitle, projectId: id });
-    } else {
-        // Standard page view for other pages
-        window.logAnalyticsEvent('page_view');
-    }
-
-    // 2. Video Tracking (Heartbeats)
+    // Video Tracking (Heartbeats)
     // Listens for all 'play' and 'pause' events on the page (capturing)
     document.addEventListener('play', (e) => {
         if (e.target.tagName === 'VIDEO') {

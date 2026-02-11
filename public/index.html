@@ -2792,6 +2792,9 @@
                     localStorage.removeItem('studentId');
                 }
 
+                // NEW: Track login time for session duration calculation
+                localStorage.setItem('loginTime', Date.now().toString());
+
                 // Save file link if provided
                 if (fileLink) {
                     localStorage.setItem('currentStudentFileLink', fileLink);
@@ -3285,6 +3288,8 @@
                 currentStudent = null;
                 studentProgress = null;
                 localStorage.removeItem('currentStudent');
+                localStorage.removeItem('studentId');
+                localStorage.removeItem('loginTime');
                 updateLoginButton();
 
                 renderAssignedProjects([]);

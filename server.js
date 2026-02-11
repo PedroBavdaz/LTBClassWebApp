@@ -970,6 +970,126 @@ app.get('/api/analytics/summary', (req, res) => {
 });
 
 /**
+ * NEW: Get detailed activity logs for a date range
+ * Query params: startDate, endDate, studentId, eventType
+ * Example: GET /api/activity-logs?startDate=2026-02-06&eventType=student_login
+ */
+app.get('/api/activity-logs', async (req, res) => {
+    try {
+        const { startDate, endDate, studentId, eventType } = req.query;
+
+        const start = startDate || new Date().toISOString().split('T')[0];
+        const end = endDate || start;
+
+        let logs = analyticsService.getLogsForRange(start, end);
+
+        // Filter by student if specified
+        if (studentId) {
+            logs = logs.filter(log => log.studentId === studentId);
+        }
+
+        // Filter by event type if specified
+        if (eventType) {
+            logs = logs.filter(log => log.eventType === eventType);
+        }
+
+        res.json({
+            success: true,
+            count: logs.length,
+            logs: logs
+        });
+    } catch (error) {
+        console.error('[ACTIVITY-LOGS] Error:', error);
+        res.status(500).json({ success: false, error: error.message });
+    }
+});
+
+// ============================================================================
+// OFFLINE QUEUE MANAGEMENT ENDPOINTS
+// ============================================================================
+
+/**
+ * Manual queue sync endpoint
+ * Manually triggers processing of all pending check-ins in the offline queue
+ *
+ * @route POST /api/sync-queue
+ * @returns {Object} - Success status and processing results
+ *
+ * Example: POST http://localhost:3002/api/sync-queue
+ * Response: { success: true, processed: 3, successful: 2, failed: 1, pending: 1 }
+ */
+app.post('/api/sync-queue', async (req, res) => {
+    try {
+        const offlineQueue = require('./offline-queue-service');
+        const result = await offlineQueue.processQueue();
+
+        res.json({
+            success: true,
+            processed: result.processed,
+            successful: result.successful,
+            failed: result.failed,
+            pending: result.pending
+        });
+    } catch (error) {
+        console.error('[QUEUE-SYNC] Error:', error);
+        res.status(500).json({ success: false, error: error.message });
+    }
+});
+
+/**
+ * Get queue status endpoint
+ * Returns statistics about the offline queue without processing it
+ *
+ * @route GET /api/queue-status
+ * @returns {Object} - Queue statistics
+ *
+ * Example: GET http://localhost:3002/api/queue-status
+ * Response: { total: 5, pending: 3, failed: 2, operations: [...] }
+ */
+app.get('/api/queue-status', async (req, res) => {
+    try {
+        const offlineQueue = require('./offline-queue-service');
+        const status = await offlineQueue.getQueueStatus();
+        res.json(status);
+    } catch (error) {
+        res.status(500).json({ success: false, error: error.message });
+    }
+});
+
+/**
+ * Get service logs endpoint
+ * Returns system-level logs (WiFi status, queue events, server events)
+ *
+ * @route GET /api/service-logs
+ * @query {string} startDate - Start date (YYYY-MM-DD)
+ * @query {string} endDate - End date (YYYY-MM-DD)
+ * @returns {Object} - Service logs
+ *
+ * Example: GET http://localhost:3002/api/service-logs?startDate=2026-02-06
+ * Response: { success: true, count: 10, logs: [...] }
+ */
+app.get('/api/service-logs', async (req, res) => {
+    try {
+        const serviceLogger = require('./service-logger');
+        const { startDate, endDate } = req.query;
+
+        const start = startDate || new Date().toISOString().split('T')[0];
+        const end = endDate || start;
+
+        const logs = serviceLogger.getLogs(start, end);
+
+        res.json({
+            success: true,
+            count: logs.length,
+            logs: logs
+        });
+    } catch (error) {
+        console.error('[SERVICE-LOGS] Error:', error);
+        res.status(500).json({ success: false, error: error.message });
+    }
+});
+
+/**
  * Gets the server's local network IP address
  * This is the IP address students use to connect
  *
@@ -1247,6 +1367,20 @@ io.on('connection', (socket) => {
                     console.error('[SOCKET] Lookup Error:', err);
                 }
             }
+
+            // ===== NEW: TRACK LOGIN EVENT =====
+            try {
+                await analyticsService.logEvent({
+                    studentId: targetId || 'unknown',
+                    time: new Date().toISOString(),
+                    action: 'login'
+                });
+                console.log(`[ANALYTICS] Login tracked: ${targetId || data.studentName}`);
+            } catch (trackingErr) {
+                // Non-blocking: don't break login if tracking fails
+                console.error('[ANALYTICS] Error tracking login:', trackingErr);
+            }
+            // ===== END TRACKING =====
 
             // [BACKUP] Mark attendance via Socket
             if (targetId) {
@@ -3046,6 +3180,83 @@ server.listen(PORT, '0.0.0.0', () => {
     console.log('=============================================');
     console.log('\nPress Ctrl+C to stop the server\n');
 });
+
+// ============================================================================
+// SERVICE LOGGING & MONITORING
+// ============================================================================
+const serviceLogger = require('./service-logger');
+const dns = require('dns');
+
+// Log server startup
+serviceLogger.logServerStart(PORT, process.env.DEPLOYMENT_MODE || 'offline');
+
+// ============================================================================
+// OFFLINE QUEUE AUTO-SYNC
+// ============================================================================
+// Process pending check-ins from offline queue
+const offlineQueue = require('./offline-queue-service');
+
+// Process queue on server startup (wait 5 seconds for services to initialize)
+setTimeout(async () => {
+    console.log('[QUEUE] Processing pending check-ins from offline queue...');
+    try {
+        const result = await offlineQueue.processQueue();
+        if (result.processed > 0) {
+            console.log(`[QUEUE] Startup: ${result.processed} check-ins, ${result.successful} successful`);
+        }
+    } catch (err) {
+        console.error('[QUEUE] Startup processing error:', err);
+    }
+}, 5000);
+
+// Try to process queue every 30 seconds (aggressive retry when offline)
+setInterval(async () => {
+    try {
+        const result = await offlineQueue.processQueue();
+        if (result.processed > 0) {
+            console.log(`[QUEUE] Processed ${result.processed} check-ins (${result.successful} successful)`);
+        }
+    } catch (err) {
+        // Silent fail - will retry next interval
+    }
+}, 30 * 1000); // 30 seconds - ping frequently to catch connection restoration quickly
+
+// ============================================================================
+// NETWORK STATUS MONITORING
+// ============================================================================
+// Track WiFi/network connection status and log changes
+let lastNetworkStatus = null;
+
+// Check network status by attempting to resolve a well-known domain
+function checkNetworkStatus() {
+    dns.resolve('www.google.com', (err) => {
+        const isOnline = !err;
+
+        // Only log if status changed
+        if (lastNetworkStatus !== null && lastNetworkStatus !== isOnline) {
+            serviceLogger.logNetworkStatus(isOnline, {
+                previousStatus: lastNetworkStatus ? 'online' : 'offline',
+                queuePending: lastNetworkStatus === false ? 'will retry' : 'n/a'
+            });
+
+            // If we just came back online, trigger immediate queue processing
+            if (isOnline && lastNetworkStatus === false) {
+                console.log('[NETWORK] Connection restored - triggering queue sync');
+                offlineQueue.processQueue().catch(err => {
+                    console.error('[NETWORK] Queue sync error:', err);
+                });
+            }
+        }
+
+        lastNetworkStatus = isOnline;
+    });
+}
+
+// Check network status every 30 seconds
+setInterval(checkNetworkStatus, 30 * 1000);
+
+// Initial check after 3 seconds
+setTimeout(checkNetworkStatus, 3000);
 
 /*
  * ============================================================================

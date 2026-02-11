@@ -8,6 +8,9 @@ if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
 }
 
+// Single master log file for all students
+const MASTER_LOG_FILE = path.join(DATA_DIR, 'student_activity.jsonl');
+
 /**
  * Analytics Service
  * Handles logging of telemetry events to local JSONL files.
@@ -47,28 +50,27 @@ const analyticsService = {
                 }
             }
 
-            // 2. FILESYSTEM LOGGING (Always, as backup/local source)
-            const hostname = os.hostname().replace(/[^a-zA-Z0-9.-]/g, '_'); // Sanitize hostname
-            const date = new Date();
-            const dateStr = date.toISOString().split('T')[0]; // YYYY-MM-DD
+            // 2. FILESYSTEM LOGGING (Check if enabled to save storage)
+            const activityLoggingEnabled = process.env.ENABLE_ACTIVITY_LOGGING !== 'false';
 
-            // Filename: analytics_YYYY-MM-DD_<HOSTNAME>.jsonl
-            const filename = `analytics_${dateStr}_${hostname}.jsonl`;
-            const filePath = path.join(DATA_DIR, filename);
+            if (activityLoggingEnabled) {
+                const hostname = os.hostname().replace(/[^a-zA-Z0-9.-]/g, '_');
+                const date = new Date();
 
-            // Add server-side metadata
-            const entry = {
-                ...eventData,
-                serverTimestamp: date.toISOString(),
-                serverHostname: hostname
-            };
+                // Add server-side metadata
+                const entry = {
+                    ...eventData,
+                    serverTimestamp: date.toISOString(),
+                    serverHostname: hostname
+                };
 
-            // Append to file (JSONL format: one JSON object per line)
-            const line = JSON.stringify(entry) + '\n';
+                // Append to single master log file (JSONL format: one JSON object per line)
+                const line = JSON.stringify(entry) + '\n';
 
-            fs.appendFile(filePath, line, (err) => {
-                if (err) console.error('Error writing to analytics file:', err);
-            });
+                fs.appendFile(MASTER_LOG_FILE, line, (err) => {
+                    if (err) console.error('Error writing to analytics file:', err);
+                });
+            }
 
         } catch (error) {
             console.error('Error in logEvent:', error);
@@ -76,39 +78,30 @@ const analyticsService = {
     },
 
     /**
-     * Reads all JSONL files for a given date and returns a unified array of events.
-     * Handles hostname-partitioned files (analytics_YYYY-MM-DD_HOSTNAME.jsonl).
+     * Reads all events from the master log file for a given date.
      * @param {string} dateStr - Date string in YYYY-MM-DD format.
-     * @returns {Array} - Array of event objects.
+     * @returns {Array} - Array of event objects for that date.
      */
     getDailyLogs: (dateStr) => {
         try {
-            if (!fs.existsSync(DATA_DIR)) return [];
+            if (!fs.existsSync(MASTER_LOG_FILE)) return [];
 
-            // Find all files matching the date pattern
-            // Pattern: analytics_2025-12-30_*.jsonl
-            const files = fs.readdirSync(DATA_DIR).filter(f =>
-                f.startsWith(`analytics_${dateStr}_`) && f.endsWith('.jsonl')
-            );
-
+            const content = fs.readFileSync(MASTER_LOG_FILE, 'utf8');
             let allEvents = [];
 
-            files.forEach(file => {
-                try {
-                    const content = fs.readFileSync(path.join(DATA_DIR, file), 'utf8');
-                    // Split by newlines and parse each line
-                    content.split('\n').forEach(line => {
-                        if (line.trim()) {
-                            try {
-                                const event = JSON.parse(line);
-                                allEvents.push(event);
-                            } catch (e) {
-                                // Skip malformed lines
-                            }
+            // Split by newlines and parse each line
+            content.split('\n').forEach(line => {
+                if (line.trim()) {
+                    try {
+                        const event = JSON.parse(line);
+                        // Filter events by date
+                        const eventDate = (event.serverTimestamp || event.timestamp || '').split('T')[0];
+                        if (eventDate === dateStr) {
+                            allEvents.push(event);
                         }
-                    });
-                } catch (err) {
-                    console.error(`Error reading analytics file ${file}:`, err);
+                    } catch (e) {
+                        // Skip malformed lines
+                    }
                 }
             });
 
@@ -124,19 +117,38 @@ const analyticsService = {
      * Helper: Get logs for a date range (Inclusive)
      */
     getLogsForRange: (startDate, endDate) => {
-        let allEvents = [];
-        let current = new Date(startDate);
-        const end = new Date(endDate);
+        try {
+            if (!fs.existsSync(MASTER_LOG_FILE)) return [];
 
-        while (current <= end) {
-            const dateStr = current.toISOString().split('T')[0];
-            const dailyEvents = analyticsService.getDailyLogs(dateStr);
-            allEvents = allEvents.concat(dailyEvents);
+            const content = fs.readFileSync(MASTER_LOG_FILE, 'utf8');
+            let allEvents = [];
 
-            // Next day
-            current.setDate(current.getDate() + 1);
+            const start = new Date(startDate);
+            const end = new Date(endDate);
+
+            // Read all events and filter by date range
+            content.split('\n').forEach(line => {
+                if (line.trim()) {
+                    try {
+                        const event = JSON.parse(line);
+                        const eventDate = new Date((event.serverTimestamp || event.timestamp || '').split('T')[0]);
+
+                        // Check if event is within date range
+                        if (eventDate >= start && eventDate <= end) {
+                            allEvents.push(event);
+                        }
+                    } catch (e) {
+                        // Skip malformed lines
+                    }
+                }
+            });
+
+            return allEvents;
+
+        } catch (error) {
+            console.error('Error in getLogsForRange:', error);
+            return [];
         }
-        return allEvents;
     },
 
     /**

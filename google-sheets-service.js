@@ -3141,6 +3141,16 @@ async function markAttendanceByStudentId(studentId) {
             });
 
             console.log(`[ATTENDANCE] marked TRUE for ${studentId}`);
+
+            // Log successful sync to service log
+            const serviceLogger = require('./service-logger');
+            serviceLogger.log('attendance_synced', {
+                studentId: studentId,
+                date: todayStr,
+                sheetRow: sheetRowNumber,
+                success: true
+            });
+
             return true;
         } else {
             console.log(`[ATTENDANCE] No matching booking found for ${studentId} today.`);
@@ -3148,6 +3158,32 @@ async function markAttendanceByStudentId(studentId) {
         }
 
     } catch (error) {
+        // Check if it's a network error
+        const isNetworkError = error.message?.includes('ENOTFOUND') ||
+                               error.message?.includes('ETIMEDOUT') ||
+                               error.message?.includes('network') ||
+                               error.code === 'ENOTFOUND' ||
+                               error.code === 'ETIMEDOUT';
+
+        if (isNetworkError) {
+            console.log('[ATTENDANCE] Network error - adding to offline queue');
+
+            // Log queued attendance to service log
+            const serviceLogger = require('./service-logger');
+            serviceLogger.log('attendance_queued', {
+                studentId: studentId,
+                reason: 'network_error',
+                errorCode: error.code || 'unknown'
+            });
+
+            const offlineQueue = require('./offline-queue-service');
+            const today = new Date();
+            const dateOptions = { month: 'short', day: 'numeric', year: 'numeric' };
+            const dateStr = today.toLocaleDateString('en-US', dateOptions);
+            await offlineQueue.addToQueue(studentId, dateStr);
+            return 'queued'; // Special return value indicating queued
+        }
+
         console.error('[ATTENDANCE ERROR]', error);
         return false;
     }
